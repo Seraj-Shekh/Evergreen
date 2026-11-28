@@ -50,40 +50,25 @@ const buildPriceRanges = datedRates => {
   return ranges;
 };
 
-export const getIncomeDateRange = async () => {
-  const [result] = await IncomeRecord.aggregate([
-    { $group: { _id: null, minDate: { $min: '$date' }, maxDate: { $max: '$date' } } },
-  ]);
+// This period was run as a separate cash business (no invoices) and must be fully carved out of
+// the official season report - every main figure, every Excel export - and shown only in its own
+// isolated "Cash business" section instead.
+const CASH_BUSINESS_RANGES = [
+  { fromDate: startOfUtcDay('2026-08-08'), toDate: endOfUtcDay('2026-08-20') },
+  { fromDate: startOfUtcDay('2026-09-09'), toDate: endOfUtcDay('2026-09-09') },
+];
 
-  return {
-    minDate: result?.minDate || null,
-    maxDate: result?.maxDate || null,
-  };
-};
+const cashBusinessExclusionClause = () => ({
+  $nor: CASH_BUSINESS_RANGES.map(range => ({ date: { $gte: range.fromDate, $lte: range.toDate } })),
+});
 
-// Independent of getSeasonAnalytics's own reporting-period range - this has its own fromDate/toDate
-// so the admin can check a specific window (e.g. one week) without changing the season-wide figures.
-export const getDailyBerryPicked = async ({ fromDate, toDate }) => {
-  const rangeStart = fromDate ? startOfUtcDay(fromDate) : null;
-  const rangeEnd = toDate ? endOfUtcDay(toDate) : null;
+const cashBusinessInclusionClause = () => ({
+  $or: CASH_BUSINESS_RANGES.map(range => ({ date: { $gte: range.fromDate, $lte: range.toDate } })),
+});
 
-  if (rangeStart && rangeEnd && rangeEnd < rangeStart) {
-    throw new Error('toDate cannot be earlier than fromDate');
-  }
-
-  const dateFilter = {};
-  if (rangeStart) {
-    dateFilter.$gte = rangeStart;
-  }
-  if (rangeEnd) {
-    dateFilter.$lte = rangeEnd;
-  }
-
-  const match = {
-    berryWeightKg: { $gt: 0 },
-    ...(Object.keys(dateFilter).length ? { date: dateFilter } : {}),
-  };
-
+// Shared by getDailyBerryPicked (date-range based) and the cash-business section (fixed-range
+// based): pivots (date, berryType) rows into one row per date with a column per berry type.
+const computeDailyByTypePivot = async match => {
   const dailyByTypeAggregate = await IncomeRecord.aggregate([
     { $match: match },
     {
@@ -103,8 +88,6 @@ export const getDailyBerryPicked = async ({ fromDate, toDate }) => {
     { $sort: { '_id.date': 1 } },
   ]);
 
-  // Pivot (date, berryType) rows into one row per date with a column per berry type, and
-  // discover every berry type present so the UI can render a consistent set of columns.
   const berryTypeLabelByKey = new Map();
   const byDate = new Map();
 
@@ -141,12 +124,162 @@ export const getDailyBerryPicked = async ({ fromDate, toDate }) => {
 
   const totalKg = roundTo2(dailyBerryPicked.reduce((sum, day) => sum + day.totalKg, 0));
 
-  // Total per berry type across the whole filtered range (not just per day), e.g. total
-  // Blueberry and total Lingonberry, so they're visible alongside the combined grand total.
   const totalsByType = berryTypes.reduce((accumulator, type) => {
     accumulator[type] = roundTo2(dailyBerryPicked.reduce((sum, day) => sum + (day.byType[type] || 0), 0));
     return accumulator;
   }, {});
+
+  return { berryTypes, totalsByType, dailyBerryPicked, totalKg };
+};
+
+// Shared by getSeasonAnalytics and the cash-business section: per-berry-type totals, pricing
+// stats, and the rate-by-period history.
+const computeBerryTypeBreakdown = async match => {
+  const [berryTypeAggregate, berryTypeDateRates] = await Promise.all([
+    IncomeRecord.aggregate([
+      { $match: match },
+      {
+        $project: {
+          berryTypeKey: { $trim: { input: { $toLower: { $ifNull: ['$berryType', 'unknown'] } } } },
+          amount: 1,
+          calculatedIncome: 1,
+          date: 1,
+          netKg: { $subtract: ['$berryWeightKg', '$carrotWeightKg'] },
+        },
+      },
+      {
+        $group: {
+          _id: '$berryTypeKey',
+          totalPaid: { $sum: '$calculatedIncome' },
+          totalKg: { $sum: '$netKg' },
+          recordCount: { $sum: 1 },
+          sumOfRates: { $sum: '$amount' },
+          minRate: { $min: '$amount' },
+          maxRate: { $max: '$amount' },
+          firstPickedDate: { $min: '$date' },
+          lastPickedDate: { $max: '$date' },
+        },
+      },
+      { $sort: { totalKg: -1 } },
+    ]),
+    // For reconstructing the rate history per berry type: how many records used each
+    // (berry type, date, rate) combination, so the most common rate per day can be picked.
+    IncomeRecord.aggregate([
+      { $match: match },
+      {
+        $project: {
+          berryTypeKey: { $trim: { input: { $toLower: { $ifNull: ['$berryType', 'unknown'] } } } },
+          date: 1,
+          amount: 1,
+        },
+      },
+      {
+        $group: {
+          _id: { berryTypeKey: '$berryTypeKey', date: '$date', amount: '$amount' },
+          count: { $sum: 1 },
+        },
+      },
+    ]),
+  ]);
+
+  const modeRateByTypeAndDate = new Map();
+  for (const row of berryTypeDateRates) {
+    const { berryTypeKey, date, amount } = row._id;
+    const dateKey = new Date(date).getTime();
+
+    if (!modeRateByTypeAndDate.has(berryTypeKey)) {
+      modeRateByTypeAndDate.set(berryTypeKey, new Map());
+    }
+
+    const dateMap = modeRateByTypeAndDate.get(berryTypeKey);
+    const existing = dateMap.get(dateKey);
+    if (!existing || row.count > existing.count) {
+      dateMap.set(dateKey, { date: new Date(date), amount, count: row.count });
+    }
+  }
+
+  const berryTypeBreakdown = berryTypeAggregate.map(entry => {
+    const totalKg = entry.totalKg || 0;
+    const recordCount = entry.recordCount || 0;
+    const dateMap = modeRateByTypeAndDate.get(entry._id);
+    const priceRanges = dateMap ? buildPriceRanges(Array.from(dateMap.values())) : [];
+
+    return {
+      berryType: capitalizeLabel(entry._id),
+      recordCount,
+      totalKg: roundTo2(totalKg),
+      totalPaid: roundTo2(entry.totalPaid || 0),
+      weightedAveragePricePerKg: totalKg > 0 ? roundTo2((entry.totalPaid || 0) / totalKg) : 0,
+      simpleAveragePricePerKg: recordCount > 0 ? roundTo2((entry.sumOfRates || 0) / recordCount) : 0,
+      minPricePerKg: recordCount > 0 ? roundTo2(entry.minRate || 0) : 0,
+      maxPricePerKg: recordCount > 0 ? roundTo2(entry.maxRate || 0) : 0,
+      firstPickedDate: entry.firstPickedDate || null,
+      lastPickedDate: entry.lastPickedDate || null,
+      priceRanges,
+    };
+  });
+
+  const totalBerryPickedKg = roundTo2(berryTypeBreakdown.reduce((sum, entry) => sum + entry.totalKg, 0));
+
+  return { berryTypeBreakdown, totalBerryPickedKg };
+};
+
+// The isolated "Cash business" figures for the carved-out dates - berry/kg data only, no
+// earnings - kept completely separate from the official season report.
+const getCashBusinessBerryData = async () => {
+  const match = { $and: [{ berryWeightKg: { $gt: 0 } }, cashBusinessInclusionClause()] };
+
+  const [{ berryTypeBreakdown, totalBerryPickedKg }, dailyPivot] = await Promise.all([
+    computeBerryTypeBreakdown(match),
+    computeDailyByTypePivot(match),
+  ]);
+
+  return {
+    dateRanges: CASH_BUSINESS_RANGES.map(range => ({ fromDate: range.fromDate, toDate: range.toDate })),
+    berryTypeBreakdown,
+    totalBerryPickedKg,
+    dailyBerryPicked: dailyPivot.dailyBerryPicked,
+  };
+};
+
+export const getIncomeDateRange = async () => {
+  const [result] = await IncomeRecord.aggregate([
+    { $group: { _id: null, minDate: { $min: '$date' }, maxDate: { $max: '$date' } } },
+  ]);
+
+  return {
+    minDate: result?.minDate || null,
+    maxDate: result?.maxDate || null,
+  };
+};
+
+// Independent of getSeasonAnalytics's own reporting-period range - this has its own fromDate/toDate
+// so the admin can check a specific window (e.g. one week) without changing the season-wide figures.
+export const getDailyBerryPicked = async ({ fromDate, toDate }) => {
+  const rangeStart = fromDate ? startOfUtcDay(fromDate) : null;
+  const rangeEnd = toDate ? endOfUtcDay(toDate) : null;
+
+  if (rangeStart && rangeEnd && rangeEnd < rangeStart) {
+    throw new Error('toDate cannot be earlier than fromDate');
+  }
+
+  const dateFilter = {};
+  if (rangeStart) {
+    dateFilter.$gte = rangeStart;
+  }
+  if (rangeEnd) {
+    dateFilter.$lte = rangeEnd;
+  }
+
+  const match = {
+    $and: [
+      { berryWeightKg: { $gt: 0 } },
+      Object.keys(dateFilter).length ? { date: dateFilter } : {},
+      cashBusinessExclusionClause(),
+    ],
+  };
+
+  const { berryTypes, totalsByType, dailyBerryPicked, totalKg } = await computeDailyByTypePivot(match);
 
   return {
     range: { fromDate: rangeStart, toDate: rangeEnd },
@@ -175,13 +308,20 @@ export const getSeasonAnalytics = async ({ fromDate, toDate }) => {
     dateFilter.$lte = rangeEnd;
   }
 
-  const incomeMatch = Object.keys(dateFilter).length ? { date: dateFilter } : {};
+  // Every query below excludes the carved-out cash business dates, so none of it leaks into the
+  // official season report.
+  const incomeMatch = {
+    $and: [
+      Object.keys(dateFilter).length ? { date: dateFilter } : {},
+      cashBusinessExclusionClause(),
+    ],
+  };
 
   // A record with 0 berry weight is a deliberate "did not pick that day" marker, not a real
   // picking day - it must not count toward days worked, berry totals, or pricing stats.
-  const workedMatch = { ...incomeMatch, berryWeightKg: { $gt: 0 } };
+  const workedMatch = { $and: [incomeMatch, { berryWeightKg: { $gt: 0 } }] };
 
-  const [grossByApplicant, kgByApplicant, workingDaysByApplicant, fineByApplicant, berryTypeAggregate, nonWorkingRecordCount, berryTypeDateRates] = await Promise.all([
+  const [grossByApplicant, kgByApplicant, workingDaysByApplicant, fineByApplicant, berryStats, nonWorkingRecordCount, cashBusiness] = await Promise.all([
     IncomeRecord.aggregate([
       { $match: incomeMatch },
       { $group: { _id: '$applicantId', grossEarnings: { $sum: '$calculatedIncome' } } },
@@ -199,51 +339,9 @@ export const getSeasonAnalytics = async ({ fromDate, toDate }) => {
       { $match: incomeMatch },
       { $group: { _id: '$applicantId', fineTotal: { $sum: '$netAmount' } } },
     ]),
-    IncomeRecord.aggregate([
-      { $match: workedMatch },
-      {
-        $project: {
-          berryTypeKey: { $trim: { input: { $toLower: { $ifNull: ['$berryType', 'unknown'] } } } },
-          amount: 1,
-          calculatedIncome: 1,
-          date: 1,
-          netKg: { $subtract: ['$berryWeightKg', '$carrotWeightKg'] },
-        },
-      },
-      {
-        $group: {
-          _id: '$berryTypeKey',
-          totalPaid: { $sum: '$calculatedIncome' },
-          totalKg: { $sum: '$netKg' },
-          recordCount: { $sum: 1 },
-          sumOfRates: { $sum: '$amount' },
-          minRate: { $min: '$amount' },
-          maxRate: { $max: '$amount' },
-          firstPickedDate: { $min: '$date' },
-          lastPickedDate: { $max: '$date' },
-        },
-      },
-      { $sort: { totalKg: -1 } },
-    ]),
-    IncomeRecord.countDocuments({ ...incomeMatch, berryWeightKg: 0 }),
-    // For reconstructing the rate history per berry type: how many records used each
-    // (berry type, date, rate) combination, so the most common rate per day can be picked.
-    IncomeRecord.aggregate([
-      { $match: workedMatch },
-      {
-        $project: {
-          berryTypeKey: { $trim: { input: { $toLower: { $ifNull: ['$berryType', 'unknown'] } } } },
-          date: 1,
-          amount: 1,
-        },
-      },
-      {
-        $group: {
-          _id: { berryTypeKey: '$berryTypeKey', date: '$date', amount: '$amount' },
-          count: { $sum: 1 },
-        },
-      },
-    ]),
+    computeBerryTypeBreakdown(workedMatch),
+    IncomeRecord.countDocuments({ $and: [incomeMatch, { berryWeightKg: 0 }] }),
+    getCashBusinessBerryData(),
   ]);
 
   const applicantIds = workingDaysByApplicant.map(entry => entry._id);
@@ -320,46 +418,7 @@ export const getSeasonAnalytics = async ({ fromDate, toDate }) => {
   const totalExpense = roundTo2(pickers.reduce((sum, picker) => sum + picker.expenseTotal, 0));
   const totalFine = roundTo2(pickers.reduce((sum, picker) => sum + picker.fineTotal, 0));
 
-  // For each berry type, pick the most common rate per date (the "day rate"), then collapse
-  // consecutive same-rate dates into ranges for display.
-  const modeRateByTypeAndDate = new Map();
-  for (const row of berryTypeDateRates) {
-    const { berryTypeKey, date, amount } = row._id;
-    const dateKey = new Date(date).getTime();
-
-    if (!modeRateByTypeAndDate.has(berryTypeKey)) {
-      modeRateByTypeAndDate.set(berryTypeKey, new Map());
-    }
-
-    const dateMap = modeRateByTypeAndDate.get(berryTypeKey);
-    const existing = dateMap.get(dateKey);
-    if (!existing || row.count > existing.count) {
-      dateMap.set(dateKey, { date: new Date(date), amount, count: row.count });
-    }
-  }
-
-  const berryTypeBreakdown = berryTypeAggregate.map(entry => {
-    const totalKg = entry.totalKg || 0;
-    const recordCount = entry.recordCount || 0;
-    const dateMap = modeRateByTypeAndDate.get(entry._id);
-    const priceRanges = dateMap ? buildPriceRanges(Array.from(dateMap.values())) : [];
-
-    return {
-      berryType: capitalizeLabel(entry._id),
-      recordCount,
-      totalKg: roundTo2(totalKg),
-      totalPaid: roundTo2(entry.totalPaid || 0),
-      weightedAveragePricePerKg: totalKg > 0 ? roundTo2((entry.totalPaid || 0) / totalKg) : 0,
-      simpleAveragePricePerKg: recordCount > 0 ? roundTo2((entry.sumOfRates || 0) / recordCount) : 0,
-      minPricePerKg: recordCount > 0 ? roundTo2(entry.minRate || 0) : 0,
-      maxPricePerKg: recordCount > 0 ? roundTo2(entry.maxRate || 0) : 0,
-      firstPickedDate: entry.firstPickedDate || null,
-      lastPickedDate: entry.lastPickedDate || null,
-      priceRanges,
-    };
-  });
-
-  const totalBerryPickedKg = roundTo2(berryTypeBreakdown.reduce((sum, entry) => sum + entry.totalKg, 0));
+  const { berryTypeBreakdown, totalBerryPickedKg } = berryStats;
 
   return {
     range: {
@@ -396,6 +455,7 @@ export const getSeasonAnalytics = async ({ fromDate, toDate }) => {
       aggregateWeightedAverage: totalDaysWorked > 0 ? roundTo2(totalBerryPickedKg / totalDaysWorked) : 0,
     },
     nonWorkingRecordCount,
+    cashBusiness,
     pickers,
   };
 };
