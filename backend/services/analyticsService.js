@@ -50,11 +50,30 @@ const buildPriceRanges = datedRates => {
   return ranges;
 };
 
+// Merges two already-built price-range lists (sorted by date), collapsing adjacent ranges that
+// share the same rate into one continuous range - used to show the cash-business period's rate
+// inline in the main report's rate history, without pulling its kg/earnings into the main totals.
+const mergeAdjacentRateRanges = rangeLists => {
+  const sorted = rangeLists.flat().slice().sort((left, right) => left.fromDate - right.fromDate);
+  const merged = [];
+
+  for (const range of sorted) {
+    const current = merged[merged.length - 1];
+    if (current && Math.abs(current.ratePerKg - range.ratePerKg) < 0.001) {
+      current.toDate = range.toDate > current.toDate ? range.toDate : current.toDate;
+    } else {
+      merged.push({ ...range });
+    }
+  }
+
+  return merged;
+};
+
 // This period was run as a separate cash business (no invoices) and must be fully carved out of
 // the official season report - every main figure, every Excel export - and shown only in its own
 // isolated "Cash business" section instead.
 const CASH_BUSINESS_RANGES = [
-  { fromDate: startOfUtcDay('2026-08-08'), toDate: endOfUtcDay('2026-08-20') },
+  { fromDate: startOfUtcDay('2026-08-14'), toDate: endOfUtcDay('2026-08-20') },
   { fromDate: startOfUtcDay('2026-09-09'), toDate: endOfUtcDay('2026-09-09') },
 ];
 
@@ -419,6 +438,14 @@ export const getSeasonAnalytics = async ({ fromDate, toDate }) => {
   const totalFine = roundTo2(pickers.reduce((sum, picker) => sum + picker.fineTotal, 0));
 
   const { berryTypeBreakdown, totalBerryPickedKg } = berryStats;
+
+  // The rate charged during the cash-business window is still worth showing in the main
+  // Blueberry rate history, even though that period's kg/earnings stay fully out of the totals.
+  const cashBusinessBlueberry = cashBusiness.berryTypeBreakdown.find(entry => entry.berryType === 'Blueberry');
+  const mainBlueberry = berryTypeBreakdown.find(entry => entry.berryType === 'Blueberry');
+  if (cashBusinessBlueberry?.priceRanges.length && mainBlueberry) {
+    mainBlueberry.priceRanges = mergeAdjacentRateRanges([mainBlueberry.priceRanges, cashBusinessBlueberry.priceRanges]);
+  }
 
   return {
     range: {
