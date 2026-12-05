@@ -224,6 +224,27 @@ export default function AdminAnalyticsPage() {
     }
   };
 
+  const handleExportBerryTypePickers = berryTypeGroup => {
+    if (!berryTypeGroup?.pickers?.length) {
+      setError('No picker data to export for this berry type');
+      return;
+    }
+
+    try {
+      const worksheet = XLSX.utils.json_to_sheet(buildPickerExportRows(berryTypeGroup.pickers));
+      worksheet['!cols'] = [
+        { wch: 24 }, { wch: 30 }, { wch: 12 }, { wch: 16 }, { wch: 12 },
+        { wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 14 }, { wch: 12 }, { wch: 14 }, { wch: 16 },
+      ];
+
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, `${berryTypeGroup.berryType} - Per-Picker`);
+      downloadWorkbook(workbook, `per-picker-breakdown-${berryTypeGroup.berryType.toLowerCase()}`);
+    } catch (exportError) {
+      setError(exportError.message || 'Failed to export per-picker breakdown');
+    }
+  };
+
   const handleExportDailyBerryPicked = () => {
     if (!dailyData?.dailyBerryPicked?.length) {
       setDailyError('No daily data to export');
@@ -565,6 +586,160 @@ export default function AdminAnalyticsPage() {
               </div>
             </div>
 
+          </div>
+
+          <div className="mt-6">
+            <h2 className="text-lg font-semibold text-slate-900">Earnings by berry type</h2>
+            <p className="mt-1 text-sm text-slate-500">
+              The same gross/net earnings and per-picker breakdown as above, split out separately for each berry type.
+              A day's flat expense/fine isn't tied to a berry type, so when a picker worked more than one type on the
+              same day, that day's cost is split between them in proportion to that day's gross income; on days a
+              picker had no income at all (a rest-day charge still applied), that cost is split by the picker's
+              overall gross split between their types. Per-type figures sum back to the combined totals above.
+            </p>
+
+            {analytics.pickersByBerryType.map(berryGroup => (
+              <div key={berryGroup.berryType} className="mt-4 rounded-3xl border border-forest-100 bg-white p-5 shadow-soft">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h3 className="text-base font-semibold text-slate-900">{berryGroup.berryType}</h3>
+                  <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-600">
+                    {berryGroup.pickerCount} picker{berryGroup.pickerCount === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <div className="rounded-2xl bg-forest-50 px-4 py-3">
+                    <p className="text-xs uppercase tracking-wide text-slate-500">Total gross</p>
+                    <p className="mt-1 text-lg font-semibold text-emerald-700">{formatEuro(berryGroup.totals.grossEarnings)}</p>
+                  </div>
+                  <div className="rounded-2xl bg-forest-50 px-4 py-3">
+                    <p className="text-xs uppercase tracking-wide text-slate-500">Total net</p>
+                    <p className="mt-1 text-lg font-semibold text-forest-700">{formatEuro(berryGroup.totals.netEarnings)}</p>
+                  </div>
+                  <div className="rounded-2xl bg-forest-50 px-4 py-3">
+                    <p className="text-xs uppercase tracking-wide text-slate-500">Expense + fine (allocated)</p>
+                    <p className="mt-1 text-lg font-semibold text-rose-700">{formatEuro(berryGroup.totals.expenseTotal + berryGroup.totals.fineTotal)}</p>
+                  </div>
+                  <div className="rounded-2xl bg-forest-50 px-4 py-3">
+                    <p className="text-xs uppercase tracking-wide text-slate-500">Picker-days worked</p>
+                    <p className="mt-1 text-lg font-semibold text-slate-900">{berryGroup.totals.daysWorked}</p>
+                  </div>
+                </div>
+
+                <div className="mt-4 grid gap-4 lg:grid-cols-3">
+                  <div className="rounded-2xl border border-slate-200 p-4">
+                    <p className="text-sm font-semibold text-slate-800">Gross per picker</p>
+                    <div className="mt-3 grid grid-cols-3 gap-2">
+                      <div className="rounded-xl bg-slate-50 px-3 py-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-slate-500">Average</p>
+                        <p className="mt-1 text-sm font-semibold text-slate-800">{formatEuro(berryGroup.grossEarningsPerPicker.averagePerPicker)}</p>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 px-3 py-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-slate-500">Lowest</p>
+                        <p className="mt-1 text-sm font-semibold text-slate-800">{formatEuro(berryGroup.grossEarningsPerPicker.min)}</p>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 px-3 py-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-slate-500">Highest</p>
+                        <p className="mt-1 text-sm font-semibold text-slate-800">{formatEuro(berryGroup.grossEarningsPerPicker.max)}</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-slate-200 p-4">
+                    <p className="text-sm font-semibold text-slate-800">Net per picker</p>
+                    <div className="mt-3 grid grid-cols-3 gap-2">
+                      <div className="rounded-xl bg-slate-50 px-3 py-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-slate-500">Average</p>
+                        <p className="mt-1 text-sm font-semibold text-slate-800">{formatEuro(berryGroup.netEarningsPerPicker.averagePerPicker)}</p>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 px-3 py-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-slate-500">Lowest</p>
+                        <p className="mt-1 text-sm font-semibold text-slate-800">{formatEuro(berryGroup.netEarningsPerPicker.min)}</p>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 px-3 py-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-slate-500">Highest</p>
+                        <p className="mt-1 text-sm font-semibold text-slate-800">{formatEuro(berryGroup.netEarningsPerPicker.max)}</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-slate-200 p-4">
+                    <p className="text-sm font-semibold text-slate-800">Net per picker, per day</p>
+                    <div className="mt-3 grid grid-cols-2 gap-2">
+                      <div className="rounded-xl bg-slate-50 px-3 py-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-slate-500">Avg of pickers' own rates</p>
+                        <p className="mt-1 text-sm font-semibold text-slate-800">{formatEuro(berryGroup.netEarningsPerPickerPerDay.averageOfPerPickerDailyAverages)}/day</p>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 px-3 py-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-slate-500">Weighted average</p>
+                        <p className="mt-1 text-sm font-semibold text-slate-800">{formatEuro(berryGroup.netEarningsPerPickerPerDay.aggregateWeightedAverage)}/day</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-4 flex items-center justify-between gap-3">
+                  <p className="text-xs uppercase tracking-wide text-slate-500">Per-picker breakdown</p>
+                  <button
+                    type="button"
+                    onClick={() => handleExportBerryTypePickers(berryGroup)}
+                    className="inline-flex items-center justify-center rounded-full bg-forest-700 px-4 py-2 text-xs font-semibold text-white transition hover:bg-forest-800"
+                  >
+                    Download Excel
+                  </button>
+                </div>
+
+                <div className="mt-2 overflow-hidden rounded-2xl border border-slate-200">
+                  <div className="max-h-80 overflow-y-auto">
+                    <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+                      <thead className="sticky top-0 bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+                        <tr>
+                          <th className="px-4 py-3 font-semibold">Picker</th>
+                          <th className="px-4 py-3 font-semibold">Picker ID</th>
+                          <th className="px-4 py-3 font-semibold">Days worked</th>
+                          <th className="px-4 py-3 font-semibold">Kg picked</th>
+                          <th className="px-4 py-3 font-semibold">Gross</th>
+                          <th className="px-4 py-3 font-semibold">Expense</th>
+                          <th className="px-4 py-3 font-semibold">Fine</th>
+                          <th className="px-4 py-3 font-semibold">Net</th>
+                          <th className="px-4 py-3 font-semibold">Net / day</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 bg-white">
+                        {berryGroup.pickers.map(picker => (
+                          <tr key={picker.applicantId} className="hover:bg-slate-50/70">
+                            <td className="px-4 py-3 text-slate-700">
+                              <div className="min-w-0">
+                                <p className="font-semibold text-slate-900">{picker.fullName}</p>
+                                <p className="text-xs text-slate-500">{picker.email}</p>
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-slate-700">{picker.pickerId || '—'}</td>
+                            <td className="px-4 py-3 text-slate-700">{picker.daysWorked}</td>
+                            <td className="px-4 py-3 text-slate-700">{formatKg(picker.kgPicked)}</td>
+                            <td className="px-4 py-3 text-slate-700">{formatEuro(picker.grossEarnings)}</td>
+                            <td className="px-4 py-3 text-slate-700">{formatEuro(picker.expenseTotal)}</td>
+                            <td className="px-4 py-3 text-slate-700">{formatEuro(picker.fineTotal)}</td>
+                            <td className={`px-4 py-3 font-semibold ${picker.netEarnings < 0 ? 'text-rose-700' : 'text-forest-700'}`}>{formatEuro(picker.netEarnings)}</td>
+                            <td className="px-4 py-3 text-slate-700">{formatEuro(picker.netPerDay)}</td>
+                          </tr>
+                        ))}
+                        {berryGroup.pickers.length === 0 ? (
+                          <tr>
+                            <td className="px-4 py-8 text-center text-slate-500" colSpan="9">
+                              No pickers for this berry type in this period.
+                            </td>
+                          </tr>
+                        ) : null}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            ))}
+            {analytics.pickersByBerryType.length === 0 ? (
+              <p className="mt-4 text-sm text-slate-500">No berry type data to break down for this period.</p>
+            ) : null}
           </div>
 
           <div className="mt-6 rounded-3xl border border-forest-100 bg-white p-5 shadow-soft">

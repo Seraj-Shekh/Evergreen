@@ -261,6 +261,150 @@ const getCashBusinessBerryData = async () => {
   };
 };
 
+// Builds gross/net/days-worked/kg stats per applicant, split out per berry type. Expense and
+// fine amounts aren't tied to a berry type (they're a flat per-day rate) - so when a picker
+// worked more than one type on the same day, that day's expense+fine is split between the types
+// in proportion to how much gross income came from each type that day. If a day has no gross
+// income at all (e.g. a stray fine with no matching income record), its cost is split evenly
+// across whatever types were picked that day, or dropped if none were.
+const computeBerryTypePickerStats = async (incomeMatch, workedMatch) => {
+  const [dailyByApplicantType, expenseByApplicantDate, fineByApplicantDate] = await Promise.all([
+    IncomeRecord.aggregate([
+      { $match: incomeMatch },
+      {
+        $project: {
+          applicantId: 1,
+          date: 1,
+          berryTypeKey: { $trim: { input: { $toLower: { $ifNull: ['$berryType', 'unknown'] } } } },
+          calculatedIncome: 1,
+          berryWeightKg: 1,
+          netKg: { $subtract: ['$berryWeightKg', '$carrotWeightKg'] },
+        },
+      },
+      {
+        $group: {
+          _id: { applicantId: '$applicantId', date: '$date', berryTypeKey: '$berryTypeKey' },
+          gross: { $sum: '$calculatedIncome' },
+          kg: { $sum: '$netKg' },
+          weight: { $sum: '$berryWeightKg' },
+        },
+      },
+    ]),
+    ExpenseRecord.aggregate([
+      { $match: incomeMatch },
+      { $group: { _id: { applicantId: '$applicantId', date: '$date' }, expense: { $sum: '$calculatedExpense' } } },
+    ]),
+    FineRecord.aggregate([
+      { $match: incomeMatch },
+      { $group: { _id: { applicantId: '$applicantId', date: '$date' }, fine: { $sum: '$netAmount' } } },
+    ]),
+  ]);
+
+  const dayKey = (applicantId, date) => `${applicantId}|${new Date(date).getTime()}`;
+
+  const costByDay = new Map();
+  const ensureCost = key => {
+    if (!costByDay.has(key)) {
+      costByDay.set(key, { expense: 0, fine: 0 });
+    }
+    return costByDay.get(key);
+  };
+  for (const row of expenseByApplicantDate) {
+    ensureCost(dayKey(row._id.applicantId, row._id.date)).expense = row.expense || 0;
+  }
+  for (const row of fineByApplicantDate) {
+    ensureCost(dayKey(row._id.applicantId, row._id.date)).fine = row.fine || 0;
+  }
+
+  // Group the daily rows by (applicantId, date) so each day's gross can be split across types.
+  const byDay = new Map();
+  for (const row of dailyByApplicantType) {
+    const { applicantId, date, berryTypeKey } = row._id;
+    const key = dayKey(applicantId, date);
+    if (!byDay.has(key)) {
+      byDay.set(key, { applicantId: String(applicantId), dateMs: new Date(date).getTime(), types: [] });
+    }
+    byDay.get(key).types.push({
+      berryType: capitalizeLabel(berryTypeKey),
+      gross: row.gross || 0,
+      kg: row.kg || 0,
+      worked: (row.weight || 0) > 0,
+    });
+  }
+
+  // Accumulate per (applicantId, berryType).
+  const statsByApplicantType = new Map();
+  const ensureEntry = (applicantId, berryType) => {
+    if (!statsByApplicantType.has(applicantId)) {
+      statsByApplicantType.set(applicantId, new Map());
+    }
+    const byType = statsByApplicantType.get(applicantId);
+    if (!byType.has(berryType)) {
+      byType.set(berryType, { grossEarnings: 0, expenseTotal: 0, fineTotal: 0, kgPicked: 0, daysWorked: new Set() });
+    }
+    return byType.get(berryType);
+  };
+
+  const coveredDayKeys = new Set();
+
+  for (const day of byDay.values()) {
+    const key = dayKey(day.applicantId, day.dateMs);
+    coveredDayKeys.add(key);
+    const cost = costByDay.get(key) || { expense: 0, fine: 0 };
+    const dayTotalGross = day.types.reduce((sum, type) => sum + type.gross, 0);
+
+    for (const type of day.types) {
+      const fraction = dayTotalGross > 0
+        ? type.gross / dayTotalGross
+        : (day.types.length > 0 ? 1 / day.types.length : 0);
+      const entry = ensureEntry(day.applicantId, type.berryType);
+      entry.grossEarnings += type.gross;
+      entry.expenseTotal += fraction * cost.expense;
+      entry.fineTotal += fraction * cost.fine;
+      entry.kgPicked += type.kg;
+      if (type.worked) {
+        entry.daysWorked.add(day.dateMs);
+      }
+    }
+  }
+
+  // The flat per-day expense (and sometimes a fine) can still apply on a day the picker didn't
+  // pick anything at all, so there's no berry type on that specific day to attribute it to.
+  // Allocate it across the picker's own berry types in proportion to their season-wide gross
+  // split, so per-type net earnings still sum to the combined net earnings total.
+  const orphanedCostByApplicant = new Map();
+  for (const [key, cost] of costByDay.entries()) {
+    if (coveredDayKeys.has(key) || (!cost.expense && !cost.fine)) {
+      continue;
+    }
+
+    const applicantId = key.split('|')[0];
+    if (!orphanedCostByApplicant.has(applicantId)) {
+      orphanedCostByApplicant.set(applicantId, { expense: 0, fine: 0 });
+    }
+    const aggregate = orphanedCostByApplicant.get(applicantId);
+    aggregate.expense += cost.expense || 0;
+    aggregate.fine += cost.fine || 0;
+  }
+
+  for (const [applicantId, orphaned] of orphanedCostByApplicant.entries()) {
+    const byType = statsByApplicantType.get(applicantId);
+    if (!byType) {
+      continue;
+    }
+
+    const typeEntries = Array.from(byType.values());
+    const totalGross = typeEntries.reduce((sum, entry) => sum + entry.grossEarnings, 0);
+    for (const entry of typeEntries) {
+      const fraction = totalGross > 0 ? entry.grossEarnings / totalGross : 1 / typeEntries.length;
+      entry.expenseTotal += fraction * orphaned.expense;
+      entry.fineTotal += fraction * orphaned.fine;
+    }
+  }
+
+  return statsByApplicantType;
+};
+
 export const getIncomeDateRange = async () => {
   const [result] = await IncomeRecord.aggregate([
     { $group: { _id: null, minDate: { $min: '$date' }, maxDate: { $max: '$date' } } },
@@ -340,7 +484,7 @@ export const getSeasonAnalytics = async ({ fromDate, toDate }) => {
   // picking day - it must not count toward days worked, berry totals, or pricing stats.
   const workedMatch = { $and: [incomeMatch, { berryWeightKg: { $gt: 0 } }] };
 
-  const [grossByApplicant, kgByApplicant, workingDaysByApplicant, fineByApplicant, berryStats, nonWorkingRecordCount, cashBusiness] = await Promise.all([
+  const [grossByApplicant, kgByApplicant, workingDaysByApplicant, fineByApplicant, berryStats, nonWorkingRecordCount, cashBusiness, berryTypePickerStats] = await Promise.all([
     IncomeRecord.aggregate([
       { $match: incomeMatch },
       { $group: { _id: '$applicantId', grossEarnings: { $sum: '$calculatedIncome' } } },
@@ -361,6 +505,7 @@ export const getSeasonAnalytics = async ({ fromDate, toDate }) => {
     computeBerryTypeBreakdown(workedMatch),
     IncomeRecord.countDocuments({ $and: [incomeMatch, { berryWeightKg: 0 }] }),
     getCashBusinessBerryData(),
+    computeBerryTypePickerStats(incomeMatch, workedMatch),
   ]);
 
   const applicantIds = workingDaysByApplicant.map(entry => entry._id);
@@ -439,6 +584,91 @@ export const getSeasonAnalytics = async ({ fromDate, toDate }) => {
 
   const { berryTypeBreakdown, totalBerryPickedKg } = berryStats;
 
+  // Same shape as the combined `pickers` list above, but scoped to one berry type at a time.
+  const berryTypesForPickers = new Set();
+  for (const byType of berryTypePickerStats.values()) {
+    for (const berryType of byType.keys()) {
+      berryTypesForPickers.add(berryType);
+    }
+  }
+
+  const pickersByBerryType = Array.from(berryTypesForPickers)
+    .sort((left, right) => left.localeCompare(right))
+    .map(berryType => {
+      const rows = [];
+
+      for (const [applicantId, byType] of berryTypePickerStats.entries()) {
+        const entry = byType.get(berryType);
+        if (!entry || entry.daysWorked.size === 0) {
+          continue;
+        }
+
+        const applicant = applicantById.get(applicantId);
+        const grossEarnings = roundTo2(entry.grossEarnings);
+        const expenseTotal = roundTo2(entry.expenseTotal);
+        const fineTotal = roundTo2(entry.fineTotal);
+        const netEarnings = roundTo2(grossEarnings - expenseTotal - fineTotal);
+        const daysWorked = entry.daysWorked.size;
+        const netPerDay = daysWorked > 0 ? roundTo2(netEarnings / daysWorked) : 0;
+        const kgPicked = roundTo2(entry.kgPicked);
+        const kgPickedPerDay = daysWorked > 0 ? roundTo2(kgPicked / daysWorked) : 0;
+
+        rows.push({
+          applicantId,
+          fullName: applicant?.fullName || 'Unknown picker',
+          email: applicant?.email || '',
+          groupName: applicant?.groupName || '',
+          pickerId: pickerIdByApplicantId.get(applicantId) || '',
+          daysWorked,
+          grossEarnings,
+          expenseTotal,
+          fineTotal,
+          netEarnings,
+          netPerDay,
+          kgPicked,
+          kgPickedPerDay,
+        });
+      }
+
+      rows.sort((left, right) => right.netEarnings - left.netEarnings);
+
+      const grossValues = rows.map(row => row.grossEarnings);
+      const netValues = rows.map(row => row.netEarnings);
+      const netPerDayValues = rows.map(row => row.netPerDay);
+      const typeDaysWorked = rows.reduce((sum, row) => sum + row.daysWorked, 0);
+      const typeTotalGross = roundTo2(grossValues.reduce((sum, value) => sum + value, 0));
+      const typeTotalNet = roundTo2(netValues.reduce((sum, value) => sum + value, 0));
+      const typeTotalExpense = roundTo2(rows.reduce((sum, row) => sum + row.expenseTotal, 0));
+      const typeTotalFine = roundTo2(rows.reduce((sum, row) => sum + row.fineTotal, 0));
+
+      return {
+        berryType,
+        pickerCount: rows.length,
+        totals: {
+          grossEarnings: typeTotalGross,
+          netEarnings: typeTotalNet,
+          expenseTotal: typeTotalExpense,
+          fineTotal: typeTotalFine,
+          daysWorked: typeDaysWorked,
+        },
+        grossEarningsPerPicker: {
+          averagePerPicker: roundTo2(average(grossValues)),
+          min: grossValues.length ? roundTo2(Math.min(...grossValues)) : 0,
+          max: grossValues.length ? roundTo2(Math.max(...grossValues)) : 0,
+        },
+        netEarningsPerPicker: {
+          averagePerPicker: roundTo2(average(netValues)),
+          min: netValues.length ? roundTo2(Math.min(...netValues)) : 0,
+          max: netValues.length ? roundTo2(Math.max(...netValues)) : 0,
+        },
+        netEarningsPerPickerPerDay: {
+          averageOfPerPickerDailyAverages: roundTo2(average(netPerDayValues)),
+          aggregateWeightedAverage: typeDaysWorked > 0 ? roundTo2(typeTotalNet / typeDaysWorked) : 0,
+        },
+        pickers: rows,
+      };
+    });
+
   // The rate charged during the cash-business window is still worth showing in the main
   // Blueberry rate history, even though that period's kg/earnings stay fully out of the totals.
   const cashBusinessBlueberry = cashBusiness.berryTypeBreakdown.find(entry => entry.berryType === 'Blueberry');
@@ -484,5 +714,6 @@ export const getSeasonAnalytics = async ({ fromDate, toDate }) => {
     nonWorkingRecordCount,
     cashBusiness,
     pickers,
+    pickersByBerryType,
   };
 };
