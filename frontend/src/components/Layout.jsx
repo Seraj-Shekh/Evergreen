@@ -59,12 +59,12 @@ export default function Layout() {
               <p className="mt-4 text-sm text-slate-500">
                 Web by{' '}
                 <a
-                  href="https://serajshekh.com"
+                  href="https://sesusoftware.fi/"
                   target="_blank"
                   rel="noreferrer"
                   className="font-semibold text-forest-700 underline decoration-forest-300 decoration-2 underline-offset-4 transition hover:text-forest-800"
                 >
-                  Seraj Shekh
+                  Sesu Software
                 </a>
               </p>
             </div>
